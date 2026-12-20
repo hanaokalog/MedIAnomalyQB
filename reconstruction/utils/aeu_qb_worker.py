@@ -2,7 +2,32 @@ import time
 import torch
 import os
 import sys
-from sklearn import metrics
+from sklearn import metrics as _sk_metrics
+
+
+class _FiniteMetrics:
+    """v34: sklearn metrics that do not crash on non-finite scores. A diverged run (possible for the
+    'unbounded' and 'hash' comparison bottlenecks) then finishes and saves its outputs, which keep the raw
+    non-finite values, instead of stopping at the first evaluation; the analysis reports it as non-finite."""
+    @staticmethod
+    def _clean(s):
+        s = np.asarray(s, dtype=np.float64)
+        if not np.all(np.isfinite(s)):
+            print(f"warning: {np.sum(~np.isfinite(s))} non-finite scores replaced for the metric")
+            s = np.nan_to_num(s, nan=0.0, posinf=1e30, neginf=-1e30)
+        return s
+
+    def roc_auc_score(self, y, s, *a, **k):
+        return _sk_metrics.roc_auc_score(y, self._clean(s), *a, **k)
+
+    def average_precision_score(self, y, s, *a, **k):
+        return _sk_metrics.average_precision_score(y, self._clean(s), *a, **k)
+
+    def __getattr__(self, name):
+        return getattr(_sk_metrics, name)
+
+
+metrics = _FiniteMetrics()
 from utils.util import compute_best_dice
 import numpy as np
 import scipy.ndimage
@@ -138,7 +163,8 @@ class AEU_QBWorker(AEUWorker):
                     if self.noise_gen is None:
                         self.noise_gen = torch.Generator(device=img.device)
                         self.noise_gen.manual_seed(int(self.seed) if self.seed is not None else 0)
-                    img_noised = img + make_noise_like_gpu(img, noise_level, generator=self.noise_gen)
+                    img_noised = img + make_noise_like_gpu(img, noise_level, generator=self.noise_gen,
+                                                           pixel_scale=self.opt.train['pixel_scale'])
                 else:
                     img_noised = img
 
@@ -310,6 +336,16 @@ class AEU_QBWorker(AEUWorker):
         ldp_samples = int(self.opt.test.get('ldp_samples', 1))
         test_perceptual_losses_ldp_avg = []
         test_score_maps_ldp_avg = []
+        # v34: per-draw image scores (for AUROC vs. K) and the K-averaged L2 map (score factorial, lesion analysis)
+        test_perceptual_ldp_draws = []      # list of (B, K) arrays
+        test_l2_maps_ldp_avg = []
+        # v35: single noisy pass (K = 1, the first draw): the readout reported in the revised paper
+        test_score_maps_draw1 = []
+        test_l2_maps_draw1 = []
+        # v34: per-element histogram of the noise-free QB inputs z_i in [0, 1] over the normal test images,
+        # from which the analysis computes I(z_i; z_i + Laplace) for every element (measured information)
+        LATENT_BINS = 128
+        latent_hist_normal = None
 
         test_repts = []
         test_repts_binary = []
@@ -335,6 +371,15 @@ class AEU_QBWorker(AEUWorker):
                 fire_count_normal = torch.zeros_like(fire_count_all)
             fire_count_all += fired.sum(dim=0)
             fire_count_normal += fired[is_normal].sum(dim=0)
+            if self.opt.test['save_flag'] and self.opt.model.get('bottleneck_type', 'qb') in ('qb', 'ste', 'fsq'):
+                uz = net_out['unnoised_z'].detach()[is_normal]                          # b x N, in [0, 1]
+                n_el = uz.shape[1]
+                if latent_hist_normal is None:
+                    latent_hist_normal = torch.zeros(n_el * LATENT_BINS, dtype=torch.int64, device=uz.device)
+                if uz.shape[0] > 0:
+                    bins = (uz.float() * LATENT_BINS).long().clamp_(0, LATENT_BINS - 1)
+                    flat = bins + torch.arange(n_el, device=uz.device) * LATENT_BINS
+                    latent_hist_normal += torch.bincount(flat.view(-1), minlength=n_el * LATENT_BINS)
             n_all += fired.shape[0]
             n_normal += int(is_normal.sum())
 
@@ -374,15 +419,23 @@ class AEU_QBWorker(AEUWorker):
             lossset_ldp = self.criterion(img, net_out_ldp, all_scores=True, force_firing=False)
             test_perceptual_losses_ldp += lossset_ldp["perceptual_losses"].cpu().detach().numpy().tolist()
             test_imgs_hat_for_LDP.append(net_out_ldp['x_hat'].cpu())
+            test_score_maps_draw1.append(lossset_ldp['anomaly_score_maps'].detach().cpu())
+            test_l2_maps_draw1.append(lossset_ldp['l2_anomaly_score_maps'].detach().cpu())
 
             if ldp_samples > 1:
                 acc_perc = lossset_ldp["perceptual_losses"].detach().view(-1).clone()
                 acc_map = lossset_ldp['anomaly_score_maps'].detach().clone()
+                acc_l2 = lossset_ldp['l2_anomaly_score_maps'].detach().clone()
+                draws = [lossset_ldp["perceptual_losses"].detach().view(-1).cpu()]
                 for _ in range(ldp_samples - 1):
                     net_out_k = self.net(img)                       # fresh Laplace noise in every QB layer
                     lossset_k = self.criterion(img, net_out_k, all_scores=True, force_firing=False)
                     acc_perc += lossset_k["perceptual_losses"].detach().view(-1)
                     acc_map += lossset_k['anomaly_score_maps'].detach()
+                    acc_l2 += lossset_k['l2_anomaly_score_maps'].detach()
+                    draws.append(lossset_k["perceptual_losses"].detach().view(-1).cpu())
+                test_perceptual_ldp_draws.append(torch.stack(draws, dim=1).numpy())
+                test_l2_maps_ldp_avg.append((acc_l2 / ldp_samples).cpu())
                 test_perceptual_losses_ldp_avg += (acc_perc / ldp_samples).cpu().numpy().tolist()
                 test_score_maps_ldp_avg.append((acc_map / ldp_samples).cpu())
 
@@ -548,18 +601,57 @@ class AEU_QBWorker(AEUWorker):
             plt.savefig(os.path.join(self.opt.train['save_dir'], f'tsne_Ep{epoch}.pdf'))
             plt.close()
 
-        if self.opt.test['save_flag']:
-            self.visualize_2d(test_imgs, test_imgs_hat, test_score_maps, test_names, test_labels, test_masks)
+        # v34: per-image outputs only at the final evaluation (or a standalone test), not at every eval_freq epoch
+        is_final_eval = (epoch == 'test') or (epoch == self.opt.train['epochs'])
+        if self.opt.test['save_flag'] and is_final_eval:
+            if self.opt.test.get('save_vis', False):
+                self.visualize_2d(test_imgs, test_imgs_hat, test_score_maps, test_names, test_labels, test_masks)
 
-            np.save(os.path.join(self.opt.train['save_dir'], 'test_labels.npy'), test_labels)
-            np.save(os.path.join(self.opt.train['save_dir'], 'test_scores_firing.npy'), test_scores_firing)
-            np.save(os.path.join(self.opt.train['save_dir'], 'test_scores_real_firing.npy'), test_scores_real_firing)
-            np.save(os.path.join(self.opt.train['save_dir'], 'test_perceptual_losses.npy'), test_perceptual_losses)
-            np.save(os.path.join(self.opt.train['save_dir'], 'test_perceptual_losses_heaviside.npy'), test_perceptual_losses_hv)
-            np.save(os.path.join(self.opt.train['save_dir'], 'test_recon_losses.npy'), test_recon_losses)
+            # v34: per-image outputs go to a directory unique to this run (they used to overwrite each other
+            # across epsilons and seeds); test_names is saved so that runs can be paired image by image.
+            run_tag = getattr(self.logger, 'id', None) or 'norun'
+            run_dir = os.path.join(self.opt.train['save_dir'], 'runs', f'{run_tag}_ep{epoch}')
+            os.makedirs(run_dir, exist_ok=True)
+            np.save(os.path.join(run_dir, 'test_names.npy'), np.array(test_names))
+            from utils.util import save_run_config
+            save_run_config(run_dir, self.opt, run_tag)
+            if self.opt.test.get('save_recon', False):
+                # inputs, noise-free reconstruction and one noisy-pass reconstruction (the scored readout), float16
+                np.save(os.path.join(run_dir, 'test_imgs_f16.npy'), test_imgs.numpy().astype(np.float16))
+                np.save(os.path.join(run_dir, 'test_recon_noisefree_f16.npy'), test_imgs_hat.numpy().astype(np.float16))
+                np.save(os.path.join(run_dir, 'test_recon_ldp_draw_f16.npy'), test_imgs_hat_for_LDP.numpy().astype(np.float16))
+            np.save(os.path.join(run_dir, 'test_l2_scores.npy'), test_l2_scores)
+            if latent_hist_normal is not None:
+                np.save(os.path.join(run_dir, 'latent_hist_normal.npy'),
+                        latent_hist_normal.view(-1, LATENT_BINS).cpu().numpy().astype(np.int32))   # N x 128
+            # v35: K = 1 readout (first noisy draw): L2 image scores, and for BraTS the maps
+            l2_d1 = torch.cat(test_l2_maps_draw1, dim=0)
+            np.save(os.path.join(run_dir, 'test_l2_scores_draw1.npy'), l2_d1.mean(dim=[1, 2, 3]).numpy())
+            if self.pixel_metric:
+                np.save(os.path.join(run_dir, 'test_score_maps_draw1_f16.npy'),
+                        torch.cat(test_score_maps_draw1, dim=0).numpy().astype(np.float16))
+                np.save(os.path.join(run_dir, 'test_l2_maps_draw1_f16.npy'), l2_d1.numpy().astype(np.float16))
+            if ldp_samples > 1:
+                np.save(os.path.join(run_dir, 'test_perceptual_losses_ldp_avg.npy'), test_perceptual_losses_ldp_avg)
+                np.save(os.path.join(run_dir, 'test_perceptual_ldp_draws.npy'), np.concatenate(test_perceptual_ldp_draws, axis=0))
+                l2_ldp = torch.cat(test_l2_maps_ldp_avg, dim=0)
+                np.save(os.path.join(run_dir, 'test_l2_scores_ldp_avg.npy'), l2_ldp.mean(dim=[1, 2, 3]).numpy())
+                if self.pixel_metric:
+                    # K-averaged maps (the readout reported in the paper), float16, input resolution
+                    np.save(os.path.join(run_dir, 'test_score_maps_ldp_avg_f16.npy'),
+                            torch.cat(test_score_maps_ldp_avg, dim=0).numpy().astype(np.float16))
+                    np.save(os.path.join(run_dir, 'test_l2_maps_ldp_avg_f16.npy'), l2_ldp.numpy().astype(np.float16))
+                    np.save(os.path.join(run_dir, 'test_masks.npy'), test_masks.numpy().astype(np.uint8))   # Nx1xHxW
+
+            np.save(os.path.join(run_dir, 'test_labels.npy'), test_labels)
+            np.save(os.path.join(run_dir, 'test_scores_firing.npy'), test_scores_firing)
+            np.save(os.path.join(run_dir, 'test_scores_real_firing.npy'), test_scores_real_firing)
+            np.save(os.path.join(run_dir, 'test_perceptual_losses.npy'), test_perceptual_losses)
+            np.save(os.path.join(run_dir, 'test_perceptual_losses_heaviside.npy'), test_perceptual_losses_hv)
+            np.save(os.path.join(run_dir, 'test_recon_losses.npy'), test_recon_losses)
             if full_eval:
-                np.save(os.path.join(self.opt.train['save_dir'], 'test_repts.npy'), test_repts)
-                np.save(os.path.join(self.opt.train['save_dir'], 'encoded_length.npy'), encoded_length)
+                np.save(os.path.join(run_dir, 'test_repts.npy'), test_repts)
+                np.save(os.path.join(run_dir, 'encoded_length.npy'), encoded_length)
 
         self.enable_network_grad()
         return results

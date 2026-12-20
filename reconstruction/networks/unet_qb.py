@@ -86,7 +86,9 @@ class UNet_QB(UNet):
             norm_type="group",       # "group" (per-sample, v31 default) or "batch" (legacy)
             top_pos="abs",           # v32: "abs" = learned absolute 2D positional embedding on the 8x8 tokens, "none" = v31
             max_channels=0,          # v32: cap on the channel width 2**(wf+i) of every level (0 = no cap)
-            top_mid_channels=None    # v32: channels per pixel entering the FC top mixer (None = mid_channels_per_pixel)
+            top_mid_channels=None,   # v32: channels per pixel entering the FC top mixer (None = mid_channels_per_pixel)
+            bottleneck_type="qb",    # v34: "qb" or an alternative bottleneck for the comparison (see quasibinarize.py)
+            fsq_levels=4             # v34: number of levels of the "fsq" bottleneck
     ):
         """
         QuasiBinarization version of
@@ -171,7 +173,8 @@ class UNet_QB(UNet):
                         ch(i) * (image_size//(2**i))**2, 
                         epsilon_per_dimension=epsilon,
                         using_heaviside=using_heaviside,
-                        adding_noise_in_test=adding_noise_in_test
+                        adding_noise_in_test=adding_noise_in_test,
+                        bottleneck_type=bottleneck_type, fsq_levels=fsq_levels
                     )
                 )
                 self.postneckconvs.append(
@@ -187,7 +190,8 @@ class UNet_QB(UNet):
                             latent_sizes_per_pixel[i] * (image_size//(2**i))**2, 
                             epsilon_per_dimension=epsilon,
                             using_heaviside=using_heaviside,
-                            adding_noise_in_test=adding_noise_in_test
+                            adding_noise_in_test=adding_noise_in_test,
+                            bottleneck_type=bottleneck_type, fsq_levels=fsq_levels
                         )
                     )
                     self.postneckconvs.append(
@@ -237,7 +241,8 @@ class UNet_QB(UNet):
             self.top_postpostneckConv = nn.Conv2d(mid_channels_per_pixel, prev_channels, kernel_size=1, padding=0)
             self.top_post_shortcut_conv = nn.Conv2d(top_latent_ch, prev_channels, kernel_size=1, padding=0)
 
-        self.top_bottleneck = QuasiBinarizingLayer(num_top_latent, epsilon_per_dimension=epsilon, using_heaviside=using_heaviside, adding_noise_in_test=adding_noise_in_test)
+        self.top_bottleneck = QuasiBinarizingLayer(num_top_latent, epsilon_per_dimension=epsilon, using_heaviside=using_heaviside, adding_noise_in_test=adding_noise_in_test,
+                                                   bottleneck_type=bottleneck_type, fsq_levels=fsq_levels)
 
         self.patan = ParamAtan(init_beta=0.01)
 

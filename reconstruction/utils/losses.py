@@ -430,6 +430,7 @@ class PerceptualLoss(torch.nn.Module):
         self.set_new_weights(img_weight, feature_weights)
 
         self.random_shift = random_shift
+        self.shift_px = 8   # maximum joint shift in pixels before the VGG features (8 at 128 x 128)
 
     def set_reduction(self, reduction):
         self.reduction = reduction
@@ -448,7 +449,7 @@ class PerceptualLoss(torch.nn.Module):
         y = self._preprocess(y)
 
         if(self.random_shift and keepdim==False):
-            x, y = random_shift_pair(x, y, 8, per_sample=True)
+            x, y = random_shift_pair(x, y, self.shift_px, per_sample=True)
 
         # v31: optional bf16 autocast for the (frozen) VGG19 in the training path only; the loss itself stays fp32.
         #      Evaluation (keepdim=True / anomaly maps) always runs in fp32 so that scores are unaffected.

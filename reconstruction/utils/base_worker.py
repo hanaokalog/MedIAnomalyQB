@@ -152,6 +152,25 @@ class BaseWorker:
         elif self.opt.model['name'] == 'dae':
             self.net = UNet(in_channels=self.opt.model['in_c'], n_classes=self.opt.model['in_c'])
             self.criterion = AELoss()
+        elif self.opt.model['name'] == 'unet-qb' and self.opt.model.get('arch', 'unet') == 'vit':
+            # v34: Transformer autoencoder with one QB layer (architecture-independence experiment)
+            from networks.vit_qb import ViT_QB
+            self.net = ViT_QB(
+                in_channels=self.opt.model['in_c'], image_size=self.opt.model['input_size'],
+                patch=self.opt.model.get('vit_patch', 8), dim=self.opt.model.get('vit_dim', 384),
+                enc_depth=self.opt.model.get('vit_depth', 6), dec_depth=self.opt.model.get('vit_depth', 6),
+                heads=self.opt.model.get('vit_heads', 6), qb_per_token=self.opt.model.get('vit_qb_per_token', 128),
+                epsilon=self.opt.model['epsilon'],
+                bottleneck_type=self.opt.model.get('bottleneck_type', 'qb'),
+                fsq_levels=self.opt.model.get('fsq_levels', 4))
+            self.criterion = AEU_Perceptual_QBLoss(
+                firing_rate_cost_weight=self.opt.model['firing_rate_cost_weight'],
+                perceptual_loss_weight=self.opt.model['perceptual_loss_weight'],
+                use_log_var=not self.opt.model['not_use_log_var'],
+                use_KL_divergence=self.opt.model['use_KL_divergence'],
+                rho = self.opt.model['rho']
+            )
+            self.criterion.perceptual_loss.shift_px = max(1, int(round(8 * self.opt.train['pixel_scale'])))
         elif self.opt.model['name'] == 'unet-qb':
             self.net = UNet_QB(
                 in_channels=self.opt.model['in_c'], 
@@ -170,7 +189,9 @@ class BaseWorker:
                 depth=self.opt.model.get('depth', 5),
                 latent_sizes_per_pixel=tuple(self.opt.model.get('skip_latent_sizes', (1, 2, 4, 8))) + (0,),
                 max_channels=self.opt.model.get('max_channels', 0),
-                top_mid_channels=self.opt.model.get('top_mid_channels', 32)
+                top_mid_channels=self.opt.model.get('top_mid_channels', 32),
+                bottleneck_type=self.opt.model.get('bottleneck_type', 'qb'),
+                fsq_levels=self.opt.model.get('fsq_levels', 4)
             )
             self.criterion = AEU_Perceptual_QBLoss(
                 firing_rate_cost_weight=self.opt.model['firing_rate_cost_weight'],
@@ -179,6 +200,8 @@ class BaseWorker:
                 use_KL_divergence=self.opt.model['use_KL_divergence'],
                 rho = self.opt.model['rho']
             )
+            # keep the perceptual-loss shift at the same size relative to the image (8 px at 128 x 128)
+            self.criterion.perceptual_loss.shift_px = max(1, int(round(8 * self.opt.train['pixel_scale'])))
         else:
             raise NotImplementedError("Unexpected model name: {}".format(self.opt.model['name']))
         self.net = self.net.cuda()

@@ -66,6 +66,25 @@ class Options:
 
         parser.add_argument('--wf', type=int, default=4, help='number of filters in the first layer is 2**wf')
         parser.add_argument('--latent_size_with_noise', type=int, default=4096, help='latent size for noised models')
+        parser.add_argument('--arch', type=str, default='unet', choices=['unet', 'vit'],
+                            help='v34: network of QBAE (-m unet-qb): the 7-level U-Net or a ViT autoencoder')
+        parser.add_argument('--vit_patch', type=int, default=8)
+        parser.add_argument('--vit_dim', type=int, default=384)
+        parser.add_argument('--vit_depth', type=int, default=6, help='Transformer blocks in the encoder and in the decoder')
+        parser.add_argument('--vit_heads', type=int, default=6)
+        parser.add_argument('--vit_qb_per_token', type=int, default=128, help='QB elements per token (N = tokens x this)')
+        parser.add_argument('--bottleneck_type', type=str, default='qb', choices=['qb', 'unbounded', 'hash', 'ste', 'fsq'],
+                            help='v34: QB layer or an alternative bottleneck at the same positions (comparison for the revision)')
+        parser.add_argument('--fsq_levels', type=int, default=4, help='v34: levels per element of --bottleneck_type fsq (log2 L bits)')
+        parser.add_argument('--save_vis', action='store_true',
+                            help='v34: with -save, also write the per-image PNGs of visualize_2d (thousands of files per run)')
+        parser.add_argument('--save_recon', action='store_true',
+                            help='v34: with -save, also save inputs and reconstructions (float16) in the run directory')
+        parser.add_argument('--epochs_override', type=int, default=0,
+                            help='v34: if > 0, train this many epochs instead of the per-dataset benchmark value '
+                                 '(--train-epochs is ignored by the benchmark code); for smoke tests')
+        parser.add_argument('--pixel_scale', type=float, default=None,
+                            help='v34: scale of the pixel-unit settings (blob radii, perceptual shift); default input_size/128')
         parser.add_argument('--noise', type=float, default=0.0, help='denoising AE noise level (per image standard deviation)')
         # v31: default True (this was the behaviour actually used in v30); disable with --no-using_identity_connection
         parser.add_argument('--using_identity_connection', action=argparse.BooleanOptionalAction, default=True,
@@ -142,7 +161,9 @@ class Options:
         self.dataset = args.dataset
         self.project_name = args.project_name
         self.fold = args.fold
-        self.result_dir = os.path.expanduser("~") + f'/Experiment/MedIAnomaly/{self.dataset}'
+        # v34: the result root can be moved off the home directory with MEDIANOMALY_RESULT_ROOT
+        root = os.environ.get('MEDIANOMALY_RESULT_ROOT', os.path.expanduser("~") + '/Experiment/MedIAnomaly')
+        self.result_dir = f'{root}/{self.dataset}'
 
         self.model['name'] = args.model_name
         self.model['in_c'] = self.in_c.setdefault(self.dataset, 1)
@@ -178,10 +199,20 @@ class Options:
         self.model['max_channels'] = args.max_channels
         self.model['top_mid_channels'] = args.top_mid_channels
         self.model['norm_type'] = args.norm_type
+        self.model['bottleneck_type'] = args.bottleneck_type
+        self.model['arch'] = args.arch
+        for k in ['vit_patch', 'vit_dim', 'vit_depth', 'vit_heads', 'vit_qb_per_token']:
+            self.model[k] = getattr(args, k)
+        self.model['fsq_levels'] = args.fsq_levels
+        if args.bottleneck_type == 'unbounded':
+            # the Bernoulli KL sparsity penalty needs element values in [0, 1]
+            assert not args.use_KL_divergence, '--bottleneck_type unbounded requires the KL sparsity penalty off'
 
         # --- training params --- #
         self.train['save_dir'] = '{}/{}/fold_{}'.format(self.result_dir, self.model['name'], self.fold)
         self.train['epochs'] = self.epochs.setdefault(self.dataset, 250)
+        if args.epochs_override > 0:
+            self.train['epochs'] = args.epochs_override
         self.train['eval_freq'] = args.train_eval_freq
         self.train['batch_size'] = args.train_batch_size
         self.train['lr'] = args.train_lr
@@ -189,9 +220,12 @@ class Options:
         self.train['seed'] = args.train_seed
 
         self.train['noise_level'] = args.noise
+        self.train['pixel_scale'] = args.pixel_scale if args.pixel_scale is not None else args.input_size / 128
 
         # --- test parameters --- #
         self.test['save_flag'] = args.test_save_flag
+        self.test['save_vis'] = args.save_vis
+        self.test['save_recon'] = args.save_recon
         self.test['full_eval'] = args.full_eval
         self.test['ldp_samples'] = args.ldp_samples
         self.train['grad_clip'] = args.grad_clip

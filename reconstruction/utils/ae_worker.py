@@ -16,6 +16,9 @@ class AEWorker(BaseWorker):
     def __init__(self, opt):
         super(AEWorker, self).__init__(opt)
         self.pixel_metric = True if self.opt.dataset == "brats" else False
+        # v34: evaluate() refers to these QB-only attributes; the MedIAnomaly baselines never set them
+        self.quasi_binarize_flag = getattr(self, 'quasi_binarize_flag', False)
+        self.firing_rate_cost_weight = getattr(self, 'firing_rate_cost_weight', 0)
         self.grad_flag = True if self.opt.model['name'] in ['ae-grad', 'vae-elbo', 'vae-kl', 'vae-rec', 'vae-combi'] \
             else False
 
@@ -152,7 +155,27 @@ class AEWorker(BaseWorker):
         if self.opt.test['save_flag']:
             test_imgs = torch.cat(test_imgs, dim=0)
             test_imgs_hat = torch.cat(test_imgs_hat, dim=0)
-            self.visualize_2d(test_imgs, test_imgs_hat, test_score_maps, test_names, test_labels, test_masks)
+            if self.opt.test.get('save_vis', False):
+                self.visualize_2d(test_imgs, test_imgs_hat, test_score_maps, test_names, test_labels, test_masks)
+
+        # v34: per-image outputs in a directory unique to this run, for paired tests against QBAE;
+        # only at the final epoch (or a standalone test), not at every eval_freq epoch
+        cur_epoch = getattr(self, '_cur_epoch', None)
+        if self.opt.test['save_flag'] and cur_epoch in (None, self.opt.train['epochs']):
+            run_tag = getattr(self.logger, 'id', None) or 'norun'
+            run_dir = os.path.join(self.opt.train['save_dir'], 'runs', f'{run_tag}_ep{cur_epoch or "test"}')
+            os.makedirs(run_dir, exist_ok=True)
+            np.save(os.path.join(run_dir, 'test_names.npy'), np.array(test_names))
+            from utils.util import save_run_config
+            save_run_config(run_dir, self.opt, run_tag)
+            if self.opt.test.get('save_recon', False):
+                np.save(os.path.join(run_dir, 'test_imgs_f16.npy'), test_imgs.numpy().astype(np.float16))
+                np.save(os.path.join(run_dir, 'test_recon_f16.npy'), test_imgs_hat.numpy().astype(np.float16))
+            np.save(os.path.join(run_dir, 'test_labels.npy'), test_labels)
+            np.save(os.path.join(run_dir, 'test_scores.npy'), test_scores)
+            if self.pixel_metric:
+                # anomaly maps at the input resolution (float16); resampled to a common grid in the offline evaluation
+                np.save(os.path.join(run_dir, 'test_score_maps_f16.npy'), test_score_maps.numpy().astype(np.float16))
 
             # # rept vis
             # test_repts = np.concatenate(test_repts, axis=0)  # Nxd
@@ -232,6 +255,7 @@ class AEWorker(BaseWorker):
             # self.scheduler.step()
 
             if epoch == 1 or epoch % self.opt.train['eval_freq'] == 0:
+                self._cur_epoch = epoch                              # v34: lets evaluate() save only at the end
                 eval_results = self.evaluate()
 
                 t = time.time() - t0
@@ -247,5 +271,12 @@ class AEWorker(BaseWorker):
                 self.logger.log(step=epoch, data=eval_results)
                 t0 = time.time()
 
-        self.save_checkpoint()
+        # v34: the benchmark wrote every run to the same <save_dir>/checkpoints/model.pt, which concurrent runs
+        # (e.g. two input sizes of one dataset/fold on two nodes) overwrite; now only with --save_checkpoint,
+        # under a file name unique to the run
+        if self.opt.train.get('save_checkpoint', False):
+            run_tag = getattr(self.logger, 'id', None) or 'norun'
+            os.makedirs(os.path.join(self.opt.train['save_dir'], "checkpoints"), exist_ok=True)
+            torch.save(self.net.state_dict(),
+                       os.path.join(self.opt.train['save_dir'], "checkpoints", f"model_{run_tag}.pt"))
         self.logger.finish()

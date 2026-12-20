@@ -30,8 +30,13 @@ def _gaussian_blur_fft(z: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:
 
 @torch.no_grad()
 def make_noise_like_gpu(x: torch.Tensor, sigma: float = 1.0,
-                        generator: torch.Generator = None, pad_factor: int = 2) -> torch.Tensor:
-    """x: (B,C,H,W) on any device. Returns noise with the same shape/device (float32)."""
+                        generator: torch.Generator = None, pad_factor: int = 2,
+                        pixel_scale: float = 1.0) -> torch.Tensor:
+    """x: (B,C,H,W) on any device. Returns noise with the same shape/device (float32).
+
+    pixel_scale multiplies the smoothing radii, so that the blobs keep the same size relative to the image
+    at other input sizes (pixel_scale = input_size / 128; 1.0 reproduces the 128 x 128 setting exactly).
+    The random draws are identical for every pixel_scale."""
     B, C, Hh, Ww = x.shape
     assert Hh == Ww
     dev = x.device
@@ -40,8 +45,8 @@ def make_noise_like_gpu(x: torch.Tensor, sigma: float = 1.0,
 
     mother_std = x.detach().float().flatten(1).std(dim=1, unbiased=False)       # numpy .std() = ddof 0
 
-    rad1 = torch.rand(B, **kw) * 16 + 1
-    rad2 = torch.rand(B, **kw) * 16 + 1
+    rad1 = (torch.rand(B, **kw) * 16 + 1) * pixel_scale
+    rad2 = (torch.rand(B, **kw) * 16 + 1) * pixel_scale
     shift = torch.rand(B, **kw) * 2
     power = torch.rand(B, **kw) * 2.0 + 0.01
 

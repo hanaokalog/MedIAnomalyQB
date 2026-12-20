@@ -1,3 +1,4 @@
+import os
 import torch
 import numpy as np
 from medpy import metric
@@ -320,3 +321,12 @@ def ssim(
     #     return ssim_per_channel.mean(1)
     ssim_map = _ssim(X, Y, data_range=data_range, win=win, size_average=False, K=K)
     return torch.mean(ssim_map, dim=[1, 2, 3]) if size_average else ssim_map
+
+
+def save_run_config(run_dir, opt, run_tag):
+    """v34: write the configuration of this run next to its per-image outputs (config.json)."""
+    import json
+    cfg = {'wandb_id': run_tag, 'dataset': opt.dataset, 'model': opt.model, 'train': opt.train, 'test': opt.test,
+           'project': getattr(opt, 'project_name', None)}
+    with open(os.path.join(run_dir, 'config.json'), 'w') as f:
+        json.dump(cfg, f, indent=1, default=str)
